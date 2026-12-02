@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Air Draw – Finger Painting with Your Camera</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #fff; }
+  #stage { position: fixed; inset: 0; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; }
+  .mirror { transform: scaleX(-1); }
+
+  /* Start screen */
+  #start {
+    position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; padding: 28px; text-align: center;
+    background: radial-gradient(circle at 30% 20%, #3a2a7a, #0d0b1e 70%);
+  }
+  #start h1 { font-size: 2.4rem; font-weight: 800; letter-spacing: -0.5px; }
+  #start p { font-size: 1rem; line-height: 1.5; opacity: .85; max-width: 360px; }
+  #start .tips { font-size: .9rem; text-align: left; background: rgba(255,255,255,.08); padding: 14px 18px; border-radius: 14px; line-height: 1.7; }
+  #startBtn {
+    font-size: 1.15rem; font-weight: 700; padding: 16px 40px; border: none; border-radius: 999px;
+    background: linear-gradient(135deg, #ff4fa3, #ffb347); color: #fff; box-shadow: 0 8px 24px rgba(255,79,163,.4);
+  }
+  #startBtn:disabled { opacity: .6; }
+
+  /* Toolbar */
+  #toolbar {
+    position: fixed; left: 50%; bottom: max(14px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    z-index: 10; display: none; align-items: center; gap: 10px; padding: 10px 14px;
+    background: rgba(20,20,30,.72); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-radius: 999px; max-width: 96vw; overflow-x: auto;
+  }
+  .swatch { width: 30px; height: 30px; border-radius: 50%; border: 3px solid transparent; flex: 0 0 auto; }
+  .swatch.active { border-color: #fff; transform: scale(1.12); }
+  .btn {
+    flex: 0 0 auto; background: rgba(255,255,255,.14); color: #fff; border: none;
+    border-radius: 999px; padding: 8px 12px; font-size: .9rem; font-weight: 600;
+  }
+  .btn.active { background: #fff; color: #111; }
+  #size { width: 80px; flex: 0 0 auto; accent-color: #ff4fa3; }
+
+  /* Status pill */
+  #status {
+    position: fixed; top: max(12px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    z-index: 10; padding: 8px 16px; border-radius: 999px; font-size: .9rem; font-weight: 600;
+    background: rgba(20,20,30,.72); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    display: none; white-space: nowrap;
+  }
+  #error { color: #ffb3b3; font-size: .95rem; max-width: 360px; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="drawCanvas"></canvas>
+  <canvas id="overlayCanvas"></canvas>
+</div>
+
+<div id="start">
+  <h1>✍️ Air Draw</h1>
+  <p>Draw in the air with your finger using your phone camera.</p>
+  <div class="tips">
+    ☝️ <b>Index finger up</b> → draw<br>
+    ✌️ <b>Index + middle up</b> → move without drawing<br>
+    ✊ <b>Fist / no hand</b> → stop
+  </div>
+  <button id="startBtn">Start Camera</button>
+  <div id="error"></div>
+</div>
+
+<div id="status">Loading…</div>
+
+<div id="toolbar">
+  <button class="swatch active" style="background:#ff4fa3" data-color="#ff4fa3"></button>
+  <button class="swatch" style="background:#ffd23f" data-color="#ffd23f"></button>
+  <button class="swatch" style="background:#3ee07a" data-color="#3ee07a"></button>
+  <button class="swatch" style="background:#3fa9ff" data-color="#3fa9ff"></button>
+  <button class="swatch" style="background:#ffffff" data-color="#ffffff"></button>
+  <input id="size" type="range" min="3" max="40" value="10" aria-label="Brush size">
+  <button class="btn" id="eraserBtn">🧽 Eraser</button>
+  <button class="btn" id="undoBtn">↩️ Undo</button>
+  <button class="btn" id="clearBtn">🗑️ Clear</button>
+  <button class="btn" id="flipBtn">🔄 Camera</button>
+  <button class="btn" id="saveBtn">💾 Save</button>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById("video");
+const drawCanvas = document.getElementById("drawCanvas");
+const overlayCanvas = document.getElementById("overlayCanvas");
+const dctx = drawCanvas.getContext("2d");
+const octx = overlayCanvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const errorEl = document.getElementById("error");
+const startBtn = document.getElementById("startBtn");
+
+let handLandmarker = null;
+let stream = null;
+let facingMode = "user";          // "user" = front camera, "environment" = back camera
+let color = "#ff4fa3";
+let brushSize = 10;
+let erasing = false;
+let lastPoint = null;             // last drawn point (screen px)
+let smoothed = null;              // smoothed fingertip position
+let lastVideoTime = -1;
+let wasDrawing = false;
+const history = [];               // undo snapshots
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+/* ---------- Canvas sizing ---------- */
+function resizeCanvases() {
+  const w = window.innerWidth, h = window.innerHeight;
+  // keep existing drawing when the screen rotates / resizes
+  const tmp = document.createElement("canvas");
+  tmp.width = drawCanvas.width; tmp.height = drawCanvas.height;
+  if (tmp.width && tmp.height) tmp.getContext("2d").drawImage(drawCanvas, 0, 0);
+
+  for (const c of [drawCanvas, overlayCanvas]) {
+    c.width = Math.round(w * DPR);
+    c.height = Math.round(h * DPR);
+  }
+  dctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  octx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (tmp.width && tmp.height) {
+    dctx.save(); dctx.setTransform(1, 0, 0, 1, 0, 0);
+    dctx.drawImage(tmp, 0, 0, drawCanvas.width, drawCanvas.height);
+    dctx.restore();
+  }
+}
+window.addEventListener("resize", resizeCanvases);
+resizeCanvases();
+
+/* ---------- Camera ---------- */
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  video.classList.toggle("mirror", facingMode === "user");
+  lastVideoTime = -1;
+}
+
+/* ---------- Hand model ---------- */
+async function loadModel() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate
+    },
+    runningMode: "VIDEO",
+    numHands: 1,
+    minHandDetectionConfidence: 0.6,
+    minHandPresenceConfidence: 0.6,
+    minTrackingConfidence: 0.5
+  });
+  try {
+    handLandmarker = await HandLandmarker.createFromOptions(vision, opts("GPU"));
+  } catch (e) {
+    console.warn("GPU not available, falling back to CPU", e);
+    handLandmarker = await HandLandmarker.createFromOptions(vision, opts("CPU"));
+  }
+}
+
+/* ---------- Map landmark (0–1) to screen px, matching object-fit: cover ---------- */
+function toScreen(lm) {
+  const W = window.innerWidth, H = window.innerHeight;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const scale = Math.max(W / vw, H / vh);
+  const dispW = vw * scale, dispH = vh * scale;
+  const offX = (W - dispW) / 2, offY = (H - dispH) / 2;
+  let x = lm.x * dispW + offX;
+  const y = lm.y * dispH + offY;
+  if (facingMode === "user") x = W - x;   // mirror for selfie camera
+  return { x, y };
+}
+
+/* ---------- Gesture detection ---------- */
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function fingerUp(lms, tip, pip) {
+  // finger is "up" if its tip is clearly further from the wrist than its middle joint
+  return dist(lms[tip], lms[0]) > dist(lms[pip], lms[0]) * 1.1;
+}
+function getGesture(lms) {
+  const index = fingerUp(lms, 8, 6);
+  const middle = fingerUp(lms, 12, 10);
+  const ring = fingerUp(lms, 16, 14);
+  if (index && !middle && !ring) return "draw";
+  if (index && middle) return "hover";
+  return "idle";
+}
+
+/* ---------- Drawing ---------- */
+function saveSnapshot() {
+  history.push(dctx.getImageData(0, 0, drawCanvas.width, drawCanvas.height));
+  if (history.length > 20) history.shift();
+}
+
+function drawSegment(from, to) {
+  dctx.save();
+  dctx.globalCompositeOperation = erasing ? "destination-out" : "source-over";
+  dctx.strokeStyle = color;
+  dctx.lineWidth = erasing ? brushSize * 3 : brushSize;
+  dctx.lineCap = "round";
+  dctx.lineJoin = "round";
+  if (!erasing) { dctx.shadowColor = color; dctx.shadowBlur = brushSize * 0.8; }
+  dctx.beginPath();
+  dctx.moveTo(from.x, from.y);
+  dctx.lineTo(to.x, to.y);
+  dctx.stroke();
+  dctx.restore();
+}
+
+function drawCursor(p, mode) {
+  octx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+  if (!p) return;
+  const r = erasing ? brushSize * 1.5 : Math.max(brushSize / 2, 6);
+  octx.beginPath();
+  octx.arc(p.x, p.y, r + 4, 0, Math.PI * 2);
+  octx.lineWidth = 3;
+  octx.strokeStyle = mode === "draw" ? (erasing ? "#ffffff" : color) : "rgba(255,255,255,.8)";
+  octx.stroke();
+  if (mode === "draw" && !erasing) {
+    octx.beginPath();
+    octx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    octx.fillStyle = color;
+    octx.fill();
+  }
+}
+
+/* ---------- Main loop ---------- */
+function loop() {
+  if (handLandmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const result = handLandmarker.detectForVideo(video, performance.now());
+
+    if (result.landmarks && result.landmarks.length) {
+      const lms = result.landmarks[0];
+      const gesture = getGesture(lms);
+      const raw = toScreen(lms[8]); // index fingertip
+
+      // smoothing to reduce jitter
+      smoothed = smoothed
+        ? { x: smoothed.x + (raw.x - smoothed.x) * 0.5, y: smoothed.y + (raw.y - smoothed.y) * 0.5 }
+        : raw;
+
+      if (gesture === "draw") {
+        if (!wasDrawing) { saveSnapshot(); lastPoint = smoothed; }
+        drawSegment(lastPoint, smoothed);
+        lastPoint = smoothed;
+        wasDrawing = true;
+        setStatus(erasing ? "🧽 Erasing" : "☝️ Drawing");
+      } else {
+        wasDrawing = false;
+        lastPoint = null;
+        setStatus(gesture === "hover" ? "✌️ Moving (not drawing)" : "✊ Paused");
+      }
+      drawCursor(smoothed, gesture);
+    } else {
+      wasDrawing = false;
+      lastPoint = null;
+      smoothed = null;
+      drawCursor(null);
+      setStatus("🖐️ Show your hand");
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+let lastStatus = "";
+function setStatus(t) {
+  if (t !== lastStatus) { statusEl.textContent = t; lastStatus = t; }
+}
+
+/* ---------- Start ---------- */
+startBtn.addEventListener("click", async () => {
+  errorEl.textContent = "";
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    errorEl.textContent = "Camera needs a secure (https://) link. Please open this page from an https address.";
+    return;
+  }
+  startBtn.disabled = true;
+  startBtn.textContent = "Loading…";
+  try {
+    await startCamera();
+    await loadModel();
+    document.getElementById("start").style.display = "none";
+    document.getElementById("toolbar").style.display = "flex";
+    statusEl.style.display = "block";
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    errorEl.textContent = "Couldn't start: " + (e.message || e) + ". Please allow camera access and try again.";
+    startBtn.disabled = false;
+    startBtn.textContent = "Start Camera";
+  }
+});
+
+/* ---------- Toolbar ---------- */
+document.querySelectorAll(".swatch").forEach(s => s.addEventListener("click", () => {
+  document.querySelectorAll(".swatch").forEach(x => x.classList.remove("active"));
+  s.classList.add("active");
+  color = s.dataset.color;
+  erasing = false;
+  document.getElementById("eraserBtn").classList.remove("active");
+}));
+
+document.getElementById("size").addEventListener("input", e => brushSize = +e.target.value);
+
+document.getElementById("eraserBtn").addEventListener("click", e => {
+  erasing = !erasing;
+  e.currentTarget.classList.toggle("active", erasing);
+});
+
+document.getElementById("undoBtn").addEventListener("click", () => {
+  const snap = history.pop();
+  if (snap) dctx.putImageData(snap, 0, 0);
+});
+
+document.getElementById("clearBtn").addEventListener("click", () => {
+  saveSnapshot();
+  dctx.save(); dctx.setTransform(1, 0, 0, 1, 0, 0);
+  dctx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  dctx.restore();
+});
+
+document.getElementById("flipBtn").addEventListener("click", async () => {
+  facingMode = facingMode === "user" ? "environment" : "user";
+  try { await startCamera(); } catch (e) { alert("Couldn't switch camera: " + e.message); }
+});
+
+document.getElementById("saveBtn").addEventListener("click", () => {
+  // combine camera frame + drawing into one picture
+  const out = document.createElement("canvas");
+  out.width = drawCanvas.width; out.height = drawCanvas.height;
+  const c = out.getContext("2d");
+  const W = out.width, H = out.height;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const scale = Math.max(W / vw, H / vh);
+  const dw = vw * scale, dh = vh * scale;
+  c.save();
+  if (facingMode === "user") { c.translate(W, 0); c.scale(-1, 1); }
+  c.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  c.restore();
+  c.drawImage(drawCanvas, 0, 0);
+  const a = document.createElement("a");
+  a.download = "air-drawing.png";
+  a.href = out.toDataURL("image/png");
+  a.click();
+});
+</script>
+</body>
+</html>

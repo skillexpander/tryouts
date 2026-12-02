@@ -50,6 +50,21 @@
     background: rgba(20,20,30,.72); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     display: none; white-space: nowrap;
   }
+  /* Hulk mode */
+  video.hulk { filter: sepia(1) hue-rotate(55deg) saturate(3.2) contrast(1.15) brightness(.95); }
+  #hulkVignette { position: fixed; inset: 0; pointer-events: none; z-index: 5; display: none;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(20,90,10,.55) 100%); }
+  #hulkVignette.on { display: block; }
+  #smash { position: fixed; top: 38%; left: 50%; transform: translate(-50%,-50%) scale(.3) rotate(-8deg);
+    z-index: 15; pointer-events: none; opacity: 0; font-family: Impact, "Arial Black", sans-serif;
+    font-size: 4.2rem; font-weight: 900; color: #7CFC00; letter-spacing: 2px;
+    -webkit-text-stroke: 3px #2b0a3d; text-shadow: 6px 6px 0 #5b1f86, 0 0 30px rgba(124,252,0,.8);
+    transition: transform .25s cubic-bezier(.2,1.6,.4,1), opacity .25s; }
+  #smash.show { opacity: 1; transform: translate(-50%,-50%) scale(1) rotate(-8deg); }
+  .shake { animation: shake .4s; }
+  @keyframes shake { 0%,100%{transform:translate(0,0)} 20%{transform:translate(-12px,8px)}
+    40%{transform:translate(10px,-10px)} 60%{transform:translate(-8px,-6px)} 80%{transform:translate(8px,6px)} }
+  #hulkBtn.active { background: #4caf20; color: #fff; }
   #error { color: #ffb3b3; font-size: .95rem; max-width: 360px; }
 </style>
 </head>
@@ -67,12 +82,15 @@
   <div class="tips">
     ☝️ <b>Index finger up</b> → draw<br>
     ✌️ <b>Index + middle up</b> → move without drawing<br>
-    ✊ <b>Fist / no hand</b> → stop
+    ✊ <b>Fist / no hand</b> → stop<br>
+    💪 <b>Hulk mode + fist</b> → SMASH!
   </div>
   <button id="startBtn">Start Camera</button>
   <div id="error"></div>
 </div>
 
+<div id="hulkVignette"></div>
+<div id="smash">SMASH!</div>
 <div id="status">Loading…</div>
 
 <div id="toolbar">
@@ -82,6 +100,7 @@
   <button class="swatch" style="background:#3fa9ff" data-color="#3fa9ff"></button>
   <button class="swatch" style="background:#ffffff" data-color="#ffffff"></button>
   <input id="size" type="range" min="3" max="40" value="10" aria-label="Brush size">
+  <button class="btn" id="hulkBtn">💪 Hulk</button>
   <button class="btn" id="eraserBtn">🧽 Eraser</button>
   <button class="btn" id="undoBtn">↩️ Undo</button>
   <button class="btn" id="clearBtn">🗑️ Clear</button>
@@ -111,7 +130,11 @@ let lastPoint = null;             // last drawn point (screen px)
 let smoothed = null;              // smoothed fingertip position
 let lastVideoTime = -1;
 let wasDrawing = false;
-const history = [];               // undo snapshots
+const history = [];
+let hulkMode = false;
+let lastSmash = 0;
+let prevGesture = "idle";
+const HULK_GREEN = "#5fd320";               // undo snapshots
 const DPR = Math.min(window.devicePixelRatio || 1, 2);
 
 /* ---------- Canvas sizing ---------- */
@@ -225,6 +248,9 @@ function drawSegment(from, to) {
 
 function drawCursor(p, mode) {
   octx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+  drawCursorRing(p, mode);
+}
+function drawCursorRing(p, mode) {
   if (!p) return;
   const r = erasing ? brushSize * 1.5 : Math.max(brushSize / 2, 6);
   octx.beginPath();
@@ -238,6 +264,42 @@ function drawCursor(p, mode) {
     octx.fillStyle = color;
     octx.fill();
   }
+}
+
+/* ---------- Hulk hand ---------- */
+const HAND_LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+function drawHulkHand(lms) {
+  const pts = lms.map(toScreen);
+  const size = Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y); // hand scale
+  // palm
+  octx.save();
+  octx.fillStyle = "rgba(70,160,25,.85)";
+  octx.beginPath();
+  [0,1,5,9,13,17].forEach((i,k) => k ? octx.lineTo(pts[i].x, pts[i].y) : octx.moveTo(pts[i].x, pts[i].y));
+  octx.closePath(); octx.fill();
+  // chunky fingers: dark outline, then green, then highlight
+  octx.lineCap = "round"; octx.lineJoin = "round";
+  for (const [w, c] of [[size*.42, "#1f4d0a"], [size*.34, "#4fae1c"], [size*.12, "rgba(170,255,110,.55)"]]) {
+    octx.lineWidth = w; octx.strokeStyle = c;
+    for (const [a,b] of HAND_LINKS) { octx.beginPath(); octx.moveTo(pts[a].x, pts[a].y); octx.lineTo(pts[b].x, pts[b].y); octx.stroke(); }
+  }
+  // knuckles
+  octx.fillStyle = "#3d8a14";
+  for (const i of [5,9,13,17]) { octx.beginPath(); octx.arc(pts[i].x, pts[i].y, size*.13, 0, Math.PI*2); octx.fill(); }
+  octx.restore();
+}
+
+function smash() {
+  const now = performance.now();
+  if (now - lastSmash < 1200) return;
+  lastSmash = now;
+  const el = document.getElementById("smash");
+  el.classList.add("show");
+  if (navigator.vibrate) navigator.vibrate([80, 40, 120]);
+  const stage = document.getElementById("stage");
+  stage.classList.remove("shake"); void stage.offsetWidth; stage.classList.add("shake");
+  setTimeout(() => el.classList.remove("show"), 900);
 }
 
 /* ---------- Main loop ---------- */
@@ -268,10 +330,17 @@ function loop() {
         setStatus(gesture === "hover" ? "✌️ Moving (not drawing)" : "✊ Paused");
       }
       drawCursor(smoothed, gesture);
+      if (hulkMode) {
+        drawHulkHand(lms);
+        drawCursorRing(smoothed, gesture);
+        if (gesture === "idle" && prevGesture !== "idle") smash();
+      }
+      prevGesture = gesture;
     } else {
       wasDrawing = false;
       lastPoint = null;
       smoothed = null;
+      prevGesture = "idle";
       drawCursor(null);
       setStatus("🖐️ Show your hand");
     }
@@ -319,6 +388,19 @@ document.querySelectorAll(".swatch").forEach(s => s.addEventListener("click", ()
 
 document.getElementById("size").addEventListener("input", e => brushSize = +e.target.value);
 
+document.getElementById("hulkBtn").addEventListener("click", e => {
+  hulkMode = !hulkMode;
+  e.currentTarget.classList.toggle("active", hulkMode);
+  video.classList.toggle("hulk", hulkMode);
+  document.getElementById("hulkVignette").classList.toggle("on", hulkMode);
+  if (hulkMode) {
+    color = HULK_GREEN; erasing = false;
+    document.querySelectorAll(".swatch").forEach(x => x.classList.remove("active"));
+    document.getElementById("eraserBtn").classList.remove("active");
+    smash();
+  }
+});
+
 document.getElementById("eraserBtn").addEventListener("click", e => {
   erasing = !erasing;
   e.currentTarget.classList.toggle("active", erasing);
@@ -352,7 +434,9 @@ document.getElementById("saveBtn").addEventListener("click", () => {
   const dw = vw * scale, dh = vh * scale;
   c.save();
   if (facingMode === "user") { c.translate(W, 0); c.scale(-1, 1); }
+  if (hulkMode) c.filter = "sepia(1) hue-rotate(55deg) saturate(3.2) contrast(1.15) brightness(.95)";
   c.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  c.filter = "none";
   c.restore();
   c.drawImage(drawCanvas, 0, 0);
   const a = document.createElement("a");
